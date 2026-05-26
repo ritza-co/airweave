@@ -24,6 +24,7 @@ from airweave.adapters.llm.anthropic import AnthropicLLM
 from airweave.adapters.llm.cerebras import CerebrasLLM
 from airweave.adapters.llm.fallback import FallbackChainLLM
 from airweave.adapters.llm.groq import GroqLLM
+from airweave.adapters.llm.mistral import MistralLLM
 from airweave.adapters.llm.registry import (
     PROVIDER_API_KEY_SETTINGS,
     LLMProvider,
@@ -32,6 +33,7 @@ from airweave.adapters.llm.registry import (
     get_model_spec as get_llm_model_spec,
 )
 from airweave.adapters.llm.together import TogetherLLM
+from airweave.adapters.llm.unavailable import UnavailableLLM
 from airweave.adapters.metrics import (
     PrometheusAgenticSearchMetrics,
     PrometheusDbPoolMetrics,
@@ -129,8 +131,6 @@ from airweave.domains.syncs.cursors.service import SyncCursorService
 from airweave.domains.syncs.jobs.repository import SyncJobRepository
 from airweave.domains.syncs.jobs.service import SyncJobService
 from airweave.domains.syncs.jobs.state_machine import SyncJobStateMachine
-from airweave.domains.syncs.lifecycle_service import SyncLifecycleService
-from airweave.domains.syncs.record_service import SyncRecordService
 from airweave.domains.syncs.repository import SyncRepository
 from airweave.domains.syncs.service import SyncService
 from airweave.domains.syncs.state_machine import SyncStateMachine
@@ -401,41 +401,24 @@ def create_container(settings: Settings) -> Container:
     )
 
     sync_service = SyncService(
-        state_machine=sync_deps["sync_job_state_machine"],
-        sync_factory=sync_factory,
-        sync_state_machine=sync_deps["sync_state_machine"],
-    )
-
-    sync_record_service = SyncRecordService(
         sync_repo=source_deps["sync_repo"],
         sync_job_repo=source_deps["sync_job_repo"],
-        connection_repo=source_deps["conn_repo"],
-    )
-
-    sync_lifecycle = SyncLifecycleService(
-        sc_repo=source_deps["sc_repo"],
-        collection_repo=source_deps["collection_repo"],
-        connection_repo=source_deps["conn_repo"],
         sync_cursor_repo=sync_deps["sync_cursor_repo"],
-        sync_service=sync_record_service,
-        state_machine=sync_deps["sync_job_state_machine"],
-        sync_job_repo=source_deps["sync_job_repo"],
+        state_machine=sync_deps["sync_state_machine"],
+        job_state_machine=sync_deps["sync_job_state_machine"],
         temporal_workflow_service=sync_deps["temporal_workflow_service"],
         temporal_schedule_service=sync_deps["temporal_schedule_service"],
-        response_builder=sync_deps["response_builder"],
-        event_bus=event_bus,
+        sync_factory=sync_factory,
     )
 
     # -----------------------------------------------------------------
-    # Source connection sub-services
+    # Source connection sub-services (need sync_service)
     # -----------------------------------------------------------------
     deletion_service = SourceConnectionDeletionService(
         sc_repo=source_deps["sc_repo"],
         collection_repo=source_deps["collection_repo"],
-        sync_job_repo=source_deps["sync_job_repo"],
-        sync_lifecycle=sync_lifecycle,
         response_builder=sync_deps["response_builder"],
-        temporal_workflow_service=sync_deps["temporal_workflow_service"],
+        sync_service=sync_service,
     )
     update_service = SourceConnectionUpdateService(
         sc_repo=source_deps["sc_repo"],
@@ -443,13 +426,13 @@ def create_container(settings: Settings) -> Container:
         connection_repo=source_deps["conn_repo"],
         cred_repo=source_deps["cred_repo"],
         sync_repo=source_deps["sync_repo"],
-        sync_record_service=sync_record_service,
+        sync_service=sync_service,
         source_service=source_deps["source_service"],
+        source_registry=source_deps["source_registry"],
         source_validation=source_validation,
         credential_encryptor=encryptor,
         response_builder=sync_deps["response_builder"],
         temporal_schedule_service=sync_deps["temporal_schedule_service"],
-        sync_state_machine=sync_deps["sync_state_machine"],
     )
     create_service = SourceConnectionCreationService(
         sc_repo=source_deps["sc_repo"],
@@ -459,8 +442,7 @@ def create_container(settings: Settings) -> Container:
         source_registry=source_deps["source_registry"],
         source_validation=source_validation,
         source_lifecycle=source_deps["source_lifecycle_service"],
-        sync_lifecycle=sync_lifecycle,
-        sync_record_service=sync_record_service,
+        sync_service=sync_service,
         response_builder=sync_deps["response_builder"],
         oauth_flow_service=oauth_flow_svc,
         temporal_workflow_service=sync_deps["temporal_workflow_service"],
@@ -476,7 +458,8 @@ def create_container(settings: Settings) -> Container:
         source_registry=source_deps["source_registry"],
         auth_provider_registry=source_deps["auth_provider_registry"],
         response_builder=sync_deps["response_builder"],
-        sync_lifecycle=sync_lifecycle,
+        sync_service=sync_service,
+        event_bus=event_bus,
         create_service=create_service,
         update_service=update_service,
         deletion_service=deletion_service,
@@ -496,6 +479,7 @@ def create_container(settings: Settings) -> Container:
         entity_definition_registry=source_deps["entity_definition_registry"],
         event_bus=event_bus,
         source_lifecycle=source_deps["source_lifecycle_service"],
+        access_broker=access_broker,
     )
 
     # -----------------------------------------------------------------
@@ -504,7 +488,7 @@ def create_container(settings: Settings) -> Container:
     collection_service = CollectionService(
         collection_repo=source_deps["collection_repo"],
         sc_repo=source_deps["sc_repo"],
-        sync_lifecycle=sync_lifecycle,
+        sync_service=sync_service,
         event_bus=event_bus,
         settings=settings,
         deployment_metadata_repo=VectorDbDeploymentMetadataRepository(),
@@ -520,10 +504,8 @@ def create_container(settings: Settings) -> Container:
         response_builder=sync_deps["response_builder"],
         source_registry=source_deps["source_registry"],
         source_lifecycle=source_deps["source_lifecycle_service"],
-        sync_lifecycle=sync_lifecycle,
-        sync_record_service=sync_record_service,
+        sync_service=sync_service,
         temporal_workflow_service=sync_deps["temporal_workflow_service"],
-        sync_state_machine=sync_deps["sync_state_machine"],
         event_bus=event_bus,
         organization_repo=OrgRepo(),
         sc_repo=source_deps["sc_repo"],
@@ -618,9 +600,6 @@ def create_container(settings: Settings) -> Container:
         sync_job_service=sync_deps["sync_job_service"],
         sync_job_state_machine=sync_deps["sync_job_state_machine"],
         sync_service=sync_service,
-        sync_record_service=sync_record_service,
-        sync_lifecycle=sync_lifecycle,
-        sync_state_machine=sync_deps["sync_state_machine"],
         sync_factory=sync_factory,
         entity_repo=sync_deps["entity_repo"],
         access_broker=access_broker,
@@ -1208,18 +1187,25 @@ def _build_llm_chain(
 ):
     """Build LLM fallback chain from SearchConfig, skipping providers without API keys.
 
-    Returns:
-        An LLM instance (single provider or FallbackChainLLM).
-
-    Raises:
-        ValueError: If no LLM providers are available.
+    When no provider in the chain has a configured API key (or all fail to initialize),
+    returns an ``UnavailableLLM`` null-object rather than raising. This keeps the
+    backend bootable for deployers who only use Instant search. Classic and agentic
+    search surface ``LLMUnavailableError`` on first invocation, mapped to HTTP 503.
     """
     provider_classes = {
         LLMProvider.ANTHROPIC: AnthropicLLM,
         LLMProvider.CEREBRAS: CerebrasLLM,
         LLMProvider.GROQ: GroqLLM,
+        LLMProvider.MISTRAL: MistralLLM,
         LLMProvider.TOGETHER: TogetherLLM,
     }
+
+    def _unavailable(reason: str, level: str = "info") -> UnavailableLLM:
+        getattr(logger, level)(
+            f"[SearchFactory] {reason} — classic/agentic search will return HTTP 503 "
+            "until a key is set. Instant search is unaffected."
+        )
+        return UnavailableLLM()
 
     # Collect available (provider, model_spec, class) tuples first,
     # then decide retry strategy based on how many survived.
@@ -1239,10 +1225,7 @@ def _build_llm_chain(
         available.append((provider, model, model_spec, provider_cls))
 
     if not available:
-        raise ValueError(
-            "No LLM providers available for search. "
-            "Configure at least one API key from SearchConfig.LLM_FALLBACK_CHAIN."
-        )
+        return _unavailable("No LLM provider API keys configured")
 
     # Single provider: use default retries.
     # Multiple providers: max_retries=0 for all except the last provider,
@@ -1264,9 +1247,7 @@ def _build_llm_chain(
             )
 
     if not llm_providers:
-        raise ValueError(
-            "No LLM providers available for search. All configured providers failed to initialize."
-        )
+        return _unavailable("All configured LLM providers failed to initialize", level="warning")
 
     if len(llm_providers) == 1:
         return llm_providers[0]
@@ -1284,6 +1265,7 @@ def _create_search_services(
     entity_definition_registry: "EntityDefinitionRegistry",
     event_bus: "EventBus",
     source_lifecycle: "SourceLifecycleService",
+    access_broker: "AccessBroker",
 ) -> dict:
     """Create search domain services (LLM, tokenizer, reranker, metadata builder, per-tier).
 
@@ -1297,9 +1279,6 @@ def _create_search_services(
     config = SearchConfig()
 
     # 1. Tokenizer — validate against primary LLM model requirements
-    if not config.LLM_FALLBACK_CHAIN:
-        raise ValueError("LLM_FALLBACK_CHAIN is empty — at least one provider is required")
-
     primary_provider, primary_model = config.LLM_FALLBACK_CHAIN[0]
     primary_llm_spec = get_llm_model_spec(primary_provider, primary_model)
 
@@ -1351,6 +1330,7 @@ def _create_search_services(
         sc_repo=sc_repo,
         source_registry=source_registry,
         source_lifecycle=source_lifecycle,
+        access_broker=access_broker,
     )
 
     # 6. Per-tier services

@@ -137,6 +137,12 @@ class GraphClient:
         async for site in self.get_paginated(url, params):
             yield site
 
+    async def get_all_sites(self) -> AsyncGenerator[Dict[str, Any], None]:
+        """Enumerate all sites in the tenant (requires application permissions)."""
+        url = f"{GRAPH_BASE_URL}/sites/getAllSites"
+        async for site in self.get_paginated(url):
+            yield site
+
     async def get_subsites(self, site_id: str) -> AsyncGenerator[Dict[str, Any], None]:
         """Get subsites of a SharePoint site."""
         url = f"{GRAPH_BASE_URL}/sites/{site_id}/sites"
@@ -233,11 +239,18 @@ class GraphClient:
         self,
         drive_id: str,
         delta_token: str = "",
+        prefer_headers: Optional[List[str]] = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
         """Get changes since the last delta token.
 
         Returns (changed_items, new_delta_token).
         If delta_token is empty, returns all items (initial sync).
+
+        Args:
+            drive_id: The drive to query.
+            delta_token: Continuation token from a previous delta query.
+            prefer_headers: Optional Prefer header values for app-only delta
+                (e.g., ["deltashowsharingchanges", "deltashowremovedasdeleted"]).
         """
         if delta_token:
             url = delta_token  # Delta tokens are full URLs
@@ -249,7 +262,15 @@ class GraphClient:
         delta_link = ""
 
         while current_url:
-            data = await self.get(current_url)
+            if prefer_headers:
+                headers = await self._headers()
+                headers["Prefer"] = ", ".join(prefer_headers)
+                self.logger.debug(f"GET {current_url} (Prefer: {headers['Prefer']})")
+                response = await self._http_client.get(current_url, headers=headers, timeout=30.0)
+                response.raise_for_status()
+                data = response.json()
+            else:
+                data = await self.get(current_url)
             items = data.get("value", [])
             all_items.extend(items)
 
@@ -279,6 +300,67 @@ class GraphClient:
             return data.get("value", [])
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
+                return []
+            raise
+
+    async def list_internal_tenant_users(self) -> AsyncGenerator[Dict[str, str], None]:
+        """Yield internal tenant members (``userType eq 'Member'``).
+
+        Used to expand the SharePoint "Everyone except external users" claim
+        into per-user memberships of the synthetic claim group. The Graph
+        filter excludes guests (``userType eq 'Guest'``), preserving the
+        claim's "except external" semantics.
+
+        Yields:
+            Dicts with at least ``email`` (mail or userPrincipalName,
+            lowercased) and ``display_name``. Users without any addressable
+            identifier are skipped.
+        """
+        url = (
+            f"{GRAPH_BASE_URL}/users"
+            "?$filter=userType eq 'Member'"
+            "&$select=id,mail,userPrincipalName,displayName"
+        )
+        async for u in self.get_paginated(url):
+            email = (u.get("mail") or u.get("userPrincipalName") or "").strip().lower()
+            if not email:
+                continue
+            yield {"email": email, "display_name": u.get("displayName") or email}
+
+    async def get_item_sp_unique_id(
+        self,
+        drive_id: str,
+        item_id: str,
+    ) -> Optional[str]:
+        """Fetch the SharePoint ``listItemUniqueId`` (lowercase GUID) for a drive item.
+
+        Used to translate sharing-link permissions into the underlying
+        ``SharingLinks.<itemId>.<scopeRole>.<linkId>`` SP site group viewer.
+        Only worth calling when the item has at least one ``link`` permission;
+        for items with only direct grants there's nothing to translate.
+        """
+        url = f"{GRAPH_BASE_URL}/drives/{drive_id}/items/{item_id}?$select=sharepointIds"
+        try:
+            data = await self.get(url)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise
+        sp_ids = data.get("sharepointIds") or {}
+        luid = sp_ids.get("listItemUniqueId")
+        return luid.lower() if luid else None
+
+    async def get_drive_root_permissions(
+        self,
+        drive_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Get permissions for the root of a drive (site-level permissions)."""
+        url = f"{GRAPH_BASE_URL}/drives/{drive_id}/root/permissions"
+        try:
+            data = await self.get(url)
+            return data.get("value", [])
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in (404, 403):
                 return []
             raise
 

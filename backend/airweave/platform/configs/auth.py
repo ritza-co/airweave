@@ -752,6 +752,52 @@ class ShopifyAuthConfig(AuthConfig):
     )
 
 
+class SharePointOnlineAppAuthConfig(AuthConfig):
+    """SharePoint Online app-only authentication using client credentials.
+
+    Uses client_id + client_secret for Microsoft Graph API calls,
+    and a certificate private key for SharePoint REST API calls.
+    Requires an Azure AD app registration with application permissions
+    and admin consent.
+    """
+
+    tenant_id: str = Field(
+        title="Tenant ID",
+        description="Azure AD tenant ID (e.g., 'contoso.onmicrosoft.com' or a UUID)",
+        min_length=1,
+    )
+    client_id: str = Field(
+        title="Client ID",
+        description="Application (client) ID from the Azure AD app registration",
+        min_length=1,
+    )
+    client_secret: str = Field(
+        title="Client Secret",
+        description="Client secret from the Azure AD app registration (for Graph API)",
+        min_length=1,
+        json_schema_extra={"is_secret": True},
+    )
+    private_key: str = Field(
+        title="Private Key (PEM)",
+        description=(
+            "PEM-encoded private key for certificate authentication "
+            "(for SharePoint REST API). Starts with '-----BEGIN PRIVATE KEY-----'"
+        ),
+        min_length=1,
+        json_schema_extra={"is_secret": True},
+    )
+    certificate: str = Field(
+        default="",
+        title="Certificate (PEM)",
+        description=(
+            "PEM-encoded certificate that was uploaded to the Azure AD app registration. "
+            "Used to compute the x5t thumbprint for SP REST API token exchange. "
+            "If omitted, SP site group expansion will not work."
+        ),
+        json_schema_extra={"is_secret": True},
+    )
+
+
 class ServiceNowAuthConfig(AuthConfig):
     """ServiceNow instance authentication credentials schema.
 
@@ -972,6 +1018,62 @@ class PipedreamAuthConfig(AuthConfig):
         title="Client Secret",
         description="Your Pipedream OAuth client secret.",
     )
+
+
+class CustomAuthConfig(AuthConfig):
+    """Custom Auth Provider authentication credentials schema.
+
+    Stores a base URL and API key for a customer-hosted token endpoint.
+    Airweave calls GET {base_url}/{source_connection_id} to fetch credentials
+    for each source connection. The customer is responsible for returning fresh tokens.
+
+    Contract:
+    - GET {base_url} must return 2xx (used for validation)
+    - GET {base_url}/{source_connection_id} must return JSON with credentials
+    - source_connection_id is the UUID of the source connection in Airweave
+    - All requests include an X-API-Key header for authentication
+    - No refresh_token needed — Airweave re-fetches automatically
+
+    Response format (only two shapes):
+    - Token-based sources (OAuth, PATs): {"access_token": "..."}
+    - API key sources (Stripe, etc.):   {"api_key": "..."}
+    """
+
+    base_endpoint_url: str = Field(
+        title="Endpoint Base URL",
+        description=(
+            "Base URL of your token endpoint. "
+            "Airweave calls GET {base_url}/{source_connection_id} for each "
+            "source connection and expects a JSON response with the credential "
+            'the source needs (e.g. {"access_token": "..."} for OAuth sources). '
+            "No refresh_token needed — Airweave re-fetches automatically. "
+            "GET {base_url} must return 2xx for validation."
+        ),
+    )
+    api_key: str = Field(
+        title="API Key",
+        description=(
+            "API key sent as X-API-Key header to authenticate all requests to your endpoint."
+        ),
+    )
+
+    @field_validator("base_endpoint_url")
+    @classmethod
+    def validate_base_endpoint_url(cls, v: str) -> str:
+        """Validate the endpoint URL for SSRF safety."""
+        if not v or not v.strip():
+            raise ValueError("base_endpoint_url is required")
+        v = v.strip().rstrip("/")
+        validate_url(v)
+        return v
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_api_key(cls, v: str) -> str:
+        """Validate that api_key is non-empty."""
+        if not v or not v.strip():
+            raise ValueError("api_key is required")
+        return v.strip()
 
 
 class ZohoCRMAuthConfig(OAuth2WithRefreshAuthConfig):
